@@ -371,6 +371,50 @@ MIGRATIONS: list[tuple[int, "callable"]] = [
             "ON sync_scope_events(device_id, event_seq)"
         ),
     )),
+    # v11 -> v12: persistent desktop sync state and durable outbox.
+    (12, lambda conn: (
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sync_state (
+                device_id TEXT PRIMARY KEY,
+                patient_cursor INTEGER NOT NULL DEFAULT 0,
+                removal_cursor INTEGER NOT NULL DEFAULT 0,
+                scope_version INTEGER NOT NULL DEFAULT 1,
+                target_scope_version INTEGER,
+                reset_state TEXT NOT NULL DEFAULT 'IDLE'
+                    CHECK(reset_state IN ('IDLE', 'RESET_REQUIRED', 'PURGING', 'BASELINE_SYNC')),
+                last_sync_at TEXT
+            )
+        """),
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sync_outbox (
+                change_id TEXT PRIMARY KEY,
+                patient_id INTEGER NOT NULL REFERENCES patients(patient_id) ON DELETE RESTRICT,
+                patient_number TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'in_flight', 'synced', 'conflict', 'cancelled')),
+                batch_id TEXT,
+                created_at TEXT NOT NULL,
+                sent_at TEXT,
+                acknowledged_at TEXT,
+                server_note TEXT
+            )
+        """),
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sync_outbox_status_created "
+            "ON sync_outbox(status, created_at)"
+        ),
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sync_outbox_patient "
+            "ON sync_outbox(patient_id, version)"
+        ),
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sync_outbox_batch "
+            "ON sync_outbox(batch_id)"
+        ),
+    )),
 ]
 
 

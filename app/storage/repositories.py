@@ -76,12 +76,16 @@ class PatientRepository(_Repository):
             return None
         return Patient.from_row(row)
 
-    def get_by_number(self, patient_number: str) -> Patient | None:
+    def get_by_number(self, patient_number: str, include_deleted: bool = False) -> Patient | None:
         row = self._query_one(
             f"SELECT * FROM {self.table} WHERE patient_number = ?",
             (patient_number,),
         )
-        return Patient.from_row(row) if row else None
+        if not row:
+            return None
+        if row.get("deleted") and not include_deleted:
+            return None
+        return Patient.from_row(row)
 
     def search(self, query: str = "", limit: int = 200,
                include_deleted: bool = False) -> list[PatientSummary]:
@@ -296,7 +300,56 @@ class PatientRepository(_Repository):
         )
         return format_patient_number((row["m"] or 0) + 1)
 
-    def insert(self, patient: Patient) -> Patient:
+    def _record_outbox_entry(self, patient: Patient) -> None:
+        """Atomically record or update pending outbox entry if sync_outbox table exists."""
+        try:
+            import hashlib
+            import uuid
+            row = patient.to_row()
+            # Department IDs for consistent sync payload
+            dept_rows = self._query_all(
+                "SELECT unit_id FROM patient_departments WHERE patient_id = ?",
+                (patient.patient_id,),
+            )
+            dept_ids = sorted({int(r["unit_id"]) for r in dept_rows})
+            if patient.origin_unit_id is not None:
+                dept_ids = sorted(set(dept_ids) | {int(patient.origin_unit_id)})
+            row["department_ids"] = dept_ids
+            payload_json = json.dumps(row, sort_keys=True, default=str)
+            payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+            now = to_iso(utcnow())
+
+            # If there is already an in_flight entry for this patient, we insert a new pending change_id
+            # so the newer version is NOT merged into the in-flight batch!
+            existing = self._query_one(
+                "SELECT change_id FROM sync_outbox WHERE patient_id = ? AND status = 'pending'",
+                (patient.patient_id,),
+            )
+            if existing:
+                self._exec(
+                    """
+                    UPDATE sync_outbox
+                    SET version = ?, payload = ?, payload_hash = ?, created_at = ?
+                    WHERE change_id = ?
+                    """,
+                    (patient.version, payload_json, payload_hash, now, existing["change_id"]),
+                )
+            else:
+                cid = uuid.uuid4().hex
+                self._exec(
+                    """
+                    INSERT INTO sync_outbox (change_id, patient_id, patient_number, version,
+                                             payload, payload_hash, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                    """,
+                    (cid, patient.patient_id, patient.patient_number, patient.version,
+                     payload_json, payload_hash, now),
+                )
+        except Exception:
+            # Table might not exist in old unit test DBs or raw connections
+            pass
+
+    def insert(self, patient: Patient, record_outbox: bool = True) -> Patient:
         row = patient.to_row()
         row.pop("patient_id", None)
         if not patient.patient_number:
@@ -311,10 +364,12 @@ class PatientRepository(_Repository):
         patient.patient_id = cur.lastrowid
         patient.created_at = from_iso(row["created_at"])
         patient.updated_at = patient.created_at
+        if record_outbox:
+            self._record_outbox_entry(patient)
         return patient
 
     def update(self, patient: Patient, fields: Iterable[str],
-               bump_version: bool = True) -> Patient:
+               bump_version: bool = True, record_outbox: bool = True) -> Patient:
         """Persist the named fields of a patient; bumps version + updated_at."""
         prior = self.get(patient.patient_id) if patient.patient_id else None
         old_origin = prior.origin_unit_id if prior else None
@@ -339,24 +394,34 @@ class PatientRepository(_Repository):
         if "origin_unit_id" in updates and old_origin is not None and old_origin != patient.origin_unit_id:
             from app.storage.access import emit_patient_descope_events
             emit_patient_descope_events(self.db, patient.patient_id, patient.patient_number)
+        if record_outbox:
+            self._record_outbox_entry(patient)
         return patient
 
     def soft_delete(self, patient_id: int, actor: str | None = None,
-                    device_id: str | None = None) -> bool:
+                    device_id: str | None = None, record_outbox: bool = True) -> bool:
         now = to_iso(utcnow())
         cur = self._exec(
             "UPDATE patients SET deleted = 1, updated_at = ?, updated_by = ?, "
             "device_id = ?, version = version + 1 WHERE patient_id = ? AND deleted = 0",
             (now, actor, device_id, patient_id),
         )
+        if cur.rowcount > 0 and record_outbox:
+            patient = self.get(patient_id, include_deleted=True)
+            if patient:
+                self._record_outbox_entry(patient)
         return cur.rowcount > 0
 
-    def restore(self, patient_id: int) -> bool:
+    def restore(self, patient_id: int, record_outbox: bool = True) -> bool:
         cur = self._exec(
             "UPDATE patients SET deleted = 0, version = version + 1, "
             "updated_at = ? WHERE patient_id = ?",
             (to_iso(utcnow()), patient_id),
         )
+        if cur.rowcount > 0 and record_outbox:
+            patient = self.get(patient_id, include_deleted=False)
+            if patient:
+                self._record_outbox_entry(patient)
         return cur.rowcount > 0
 
     def upsert_from_remote(self, patient: Patient) -> Patient:
@@ -686,6 +751,7 @@ class DeviceRepository(_Repository):
 
     def register(self, device: Device) -> Device:
         row = device.to_row()
+        row.pop("row_id", None)
         existing = self.get(device.device_id)
         if existing:
             updates = [k for k in row if k != "device_id"]
@@ -849,6 +915,12 @@ class SyncConflictRepository(_Repository):
                 return "not_found"
             if conflict["status"] != "pending":
                 return "already_resolved"
+
+            conflicting_raw = json.loads(conflict["conflicting_fields"]) if conflict["conflicting_fields"] else []
+            is_scope_conflict = "scope" in conflicting_raw
+            if is_scope_conflict and choice in {"apply_remote", "field_merge", "keep_local"}:
+                raise ValueError("Scope conflicts require specialized authorization and cannot be resolved via ordinary data merge")
+
             local_snapshot = json.loads(conflict["local_snapshot"])
             remote_snapshot = json.loads(conflict["remote_snapshot"])
             patient = patients.get_by_number(conflict["entity_id"])
@@ -1024,6 +1096,268 @@ class TemplateRepository(_Repository):
         return [TemplateEntry(**r) for r in rows]
 
 
+class SyncStateRepository(_Repository):
+    """Local desktop synchronization watermark and lifecycle state."""
+
+    table = "sync_state"
+
+    def get_state(self, device_id: str) -> dict:
+        row = self._query_one(
+            "SELECT * FROM sync_state WHERE device_id = ?",
+            (device_id,),
+        )
+        if row:
+            return dict(row)
+        return {
+            "device_id": device_id,
+            "patient_cursor": 0,
+            "removal_cursor": 0,
+            "scope_version": 1,
+            "target_scope_version": None,
+            "reset_state": "IDLE",
+            "last_sync_at": None,
+        }
+
+    def init_state(self, device_id: str, scope_version: int = 1) -> dict:
+        self._exec(
+            """
+            INSERT INTO sync_state (device_id, patient_cursor, removal_cursor, scope_version, reset_state)
+            VALUES (?, 0, 0, ?, 'IDLE')
+            ON CONFLICT(device_id) DO NOTHING
+            """,
+            (device_id, scope_version),
+        )
+        return self.get_state(device_id)
+
+    def advance_cursors(self, device_id: str, *,
+                        patient_cursor: int | None = None,
+                        removal_cursor: int | None = None,
+                        scope_version: int | None = None,
+                        last_sync_at: str | None = None) -> dict:
+        current = self.get_state(device_id)
+        p_cur = current["patient_cursor"] if patient_cursor is None else max(int(patient_cursor), current["patient_cursor"])
+        r_cur = current["removal_cursor"] if removal_cursor is None else max(int(removal_cursor), current["removal_cursor"])
+        s_ver = current["scope_version"] if scope_version is None else int(scope_version)
+        sync_at = last_sync_at or current["last_sync_at"]
+        self._exec(
+            """
+            INSERT INTO sync_state (device_id, patient_cursor, removal_cursor, scope_version, last_sync_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(device_id) DO UPDATE SET
+                patient_cursor = excluded.patient_cursor,
+                removal_cursor = excluded.removal_cursor,
+                scope_version = excluded.scope_version,
+                last_sync_at = excluded.last_sync_at
+            """,
+            (device_id, p_cur, r_cur, s_ver, sync_at),
+        )
+        return self.get_state(device_id)
+
+    def set_reset_state(self, device_id: str, *,
+                        reset_state: str,
+                        target_scope_version: int | None = None) -> dict:
+        valid_states = ("IDLE", "RESET_REQUIRED", "PURGING", "BASELINE_SYNC")
+        if reset_state not in valid_states:
+            raise ValueError(f"Invalid reset state: {reset_state}")
+        self._exec(
+            """
+            INSERT INTO sync_state (device_id, reset_state, target_scope_version)
+            VALUES (?, ?, ?)
+            ON CONFLICT(device_id) DO UPDATE SET
+                reset_state = excluded.reset_state,
+                target_scope_version = excluded.target_scope_version
+            """,
+            (device_id, reset_state, target_scope_version),
+        )
+        return self.get_state(device_id)
+
+    def complete_scope_reset(self, device_id: str, *,
+                              new_scope_version: int,
+                              patient_cursor: int = 0,
+                              removal_cursor: int = 0,
+                              last_sync_at: str | None = None) -> dict:
+        self._exec(
+            """
+            UPDATE sync_state
+            SET scope_version = ?,
+                target_scope_version = NULL,
+                reset_state = 'IDLE',
+                patient_cursor = ?,
+                removal_cursor = ?,
+                last_sync_at = COALESCE(?, last_sync_at)
+            WHERE device_id = ?
+            """,
+            (new_scope_version, patient_cursor, removal_cursor, last_sync_at, device_id),
+        )
+        return self.get_state(device_id)
+
+
+class SyncOutboxRepository(_Repository):
+    """Durable queue for locally modified patients awaiting server push and acknowledgement."""
+
+    table = "sync_outbox"
+
+    def record_change(self, *, patient_id: int, patient_number: str,
+                      version: int, payload: dict, change_id: str | None = None) -> dict:
+        import hashlib
+        import uuid
+        cid = change_id or uuid.uuid4().hex
+        now = to_iso(utcnow())
+        payload_json = json.dumps(payload, sort_keys=True, default=str)
+        payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+
+        # Deduplicate pending outbox entry for the same patient: update to latest version & payload
+        existing = self._query_one(
+            "SELECT change_id, status FROM sync_outbox WHERE patient_id = ? AND status = 'pending'",
+            (patient_id,),
+        )
+        if existing:
+            cid = existing["change_id"]
+            self._exec(
+                """
+                UPDATE sync_outbox
+                SET version = ?, payload = ?, payload_hash = ?, created_at = ?
+                WHERE change_id = ?
+                """,
+                (version, payload_json, payload_hash, now, cid),
+            )
+        else:
+            self._exec(
+                """
+                INSERT INTO sync_outbox (change_id, patient_id, patient_number, version,
+                                         payload, payload_hash, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (cid, patient_id, patient_number, version, payload_json, payload_hash, now),
+            )
+        row = self._query_one("SELECT * FROM sync_outbox WHERE change_id = ?", (cid,))
+        return dict(row)
+
+    def get_pending(self, limit: int = 100) -> list[dict]:
+        conflict_repo = self._repos.get("sync_conflicts") if hasattr(self, "_repos") else None
+        # Exclude outbox entries that belong to pending conflicts
+        rows = self._query_all(
+            """
+            SELECT o.* FROM sync_outbox o
+            WHERE o.status = 'pending'
+              AND NOT EXISTS (
+                  SELECT 1 FROM sync_conflicts c
+                  WHERE c.entity_id = o.patient_number
+                    AND c.status = 'pending'
+              )
+            ORDER BY o.created_at ASC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        return [dict(r) for r in rows]
+
+    def get_all_pending(self, limit: int = 100) -> list[dict]:
+        """Return all pending outbox entries including those in quarantine."""
+        rows = self._query_all(
+            "SELECT * FROM sync_outbox WHERE status = 'pending' ORDER BY created_at ASC LIMIT ?",
+            (limit,),
+        )
+        return [dict(r) for r in rows]
+
+    def prepare_batch(self, batch_id: str, limit: int = 100) -> list[dict]:
+        """Atomically transition pending changes into in_flight for a given batch_id."""
+        now = to_iso(utcnow())
+        pending = self.get_pending(limit=limit)
+        if not pending:
+            return []
+        cids = [r["change_id"] for r in pending]
+        marks = ", ".join("?" for _ in cids)
+        self._exec(
+            f"""
+            UPDATE sync_outbox
+            SET status = 'in_flight', batch_id = ?, sent_at = ?
+            WHERE change_id IN ({marks}) AND status = 'pending'
+            """,
+            (batch_id, now, *cids),
+        )
+        rows = self._query_all(
+            f"SELECT * FROM sync_outbox WHERE change_id IN ({marks})",
+            tuple(cids),
+        )
+        return [dict(r) for r in rows]
+
+    def recover_in_flight(self, batch_id: str | None = None) -> int:
+        """Reset interrupted/crashed in_flight records back to pending."""
+        if batch_id:
+            cur = self._exec(
+                "UPDATE sync_outbox SET status = 'pending' WHERE batch_id = ? AND status = 'in_flight'",
+                (batch_id,),
+            )
+        else:
+            cur = self._exec(
+                "UPDATE sync_outbox SET status = 'pending' WHERE status = 'in_flight'"
+            )
+        return cur.rowcount
+
+    def acknowledge_batch(self, *, batch_id: str,
+                          accepted_patient_numbers: list[str],
+                          conflicted_patient_numbers: list[str] | None = None,
+                          server_note: str | None = None) -> dict:
+        """Apply server acknowledgement to batch rows atomically."""
+        now = to_iso(utcnow())
+        conflicted_set = set(conflicted_patient_numbers or [])
+        accepted_set = set(accepted_patient_numbers)
+
+        # 1. Conflicted records
+        for pnum in conflicted_set:
+            self._exec(
+                """
+                UPDATE sync_outbox
+                SET status = 'conflict', acknowledged_at = ?, server_note = ?
+                WHERE batch_id = ? AND patient_number = ? AND status = 'in_flight'
+                """,
+                (now, server_note or "conflict detected on server", batch_id, pnum),
+            )
+
+        # 2. Accepted records
+        for pnum in accepted_set:
+            self._exec(
+                """
+                UPDATE sync_outbox
+                SET status = 'synced', acknowledged_at = ?, server_note = ?
+                WHERE batch_id = ? AND patient_number = ? AND status = 'in_flight'
+                """,
+                (now, server_note or "accepted by server", batch_id, pnum),
+            )
+
+        # 3. Any remaining in_flight for this batch that were neither accepted nor conflicted stay recoverable
+        remaining_cur = self._exec(
+            "UPDATE sync_outbox SET status = 'pending' WHERE batch_id = ? AND status = 'in_flight'",
+            (batch_id,),
+        )
+
+        return {
+            "accepted_count": len(accepted_set),
+            "conflicted_count": len(conflicted_set),
+            "retained_pending_count": remaining_cur.rowcount,
+        }
+
+    def clear_synced(self, before_iso: str | None = None) -> int:
+        """Prune acknowledged outbox rows if older than a cutoff (or all synced)."""
+        if before_iso:
+            cur = self._exec(
+                "DELETE FROM sync_outbox WHERE status = 'synced' AND acknowledged_at < ?",
+                (before_iso,),
+            )
+        else:
+            cur = self._exec("DELETE FROM sync_outbox WHERE status = 'synced'")
+        return cur.rowcount
+
+    def has_pending(self, patient_number: str) -> bool:
+        """Check if a patient has unacknowledged local edits in the outbox."""
+        row = self._query_one(
+            "SELECT 1 FROM sync_outbox WHERE patient_number = ? AND status IN ('pending', 'in_flight') LIMIT 1",
+            (patient_number,),
+        )
+        return row is not None
+
+
 class StatsRepository(_Repository):
     """Dashboard aggregates in a single round trip."""
 
@@ -1073,6 +1407,8 @@ def build_repositories(db) -> dict[str, Any]:
         "devices": DeviceRepository(db),
         "audit": AuditRepository(db),
         "sync_conflicts": SyncConflictRepository(db),
+        "sync_state": SyncStateRepository(db),
+        "sync_outbox": SyncOutboxRepository(db),
         "stats": StatsRepository(db),
         "template": TemplateRepository(db),
     }

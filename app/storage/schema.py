@@ -6,7 +6,7 @@ file can move between a desktop install and a hosted server without
 translation.
 """
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 TABLES: tuple[str, ...] = (
     # --- identity / organization ---
@@ -199,6 +199,7 @@ TABLES: tuple[str, ...] = (
                 'updated_at', NEW.updated_at, 'created_by', NEW.created_by,
                 'updated_by', NEW.updated_by, 'device_id', NEW.device_id,
                 'origin_unit_id', NEW.origin_unit_id, 'deleted', NEW.deleted,
+                'department_ids', json(COALESCE((SELECT json_group_array(unit_id) FROM patient_departments WHERE patient_id = NEW.patient_id), '[]')),
                 'change_id', NEW.change_id
             ));
     END
@@ -445,6 +446,47 @@ TABLES: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_sync_scope_events_device_seq
     ON sync_scope_events(device_id, event_seq)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sync_state (
+        device_id TEXT PRIMARY KEY,
+        patient_cursor INTEGER NOT NULL DEFAULT 0,
+        removal_cursor INTEGER NOT NULL DEFAULT 0,
+        scope_version INTEGER NOT NULL DEFAULT 1,
+        target_scope_version INTEGER,
+        reset_state TEXT NOT NULL DEFAULT 'IDLE'
+            CHECK(reset_state IN ('IDLE', 'RESET_REQUIRED', 'PURGING', 'BASELINE_SYNC')),
+        last_sync_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sync_outbox (
+        change_id TEXT PRIMARY KEY,
+        patient_id INTEGER NOT NULL REFERENCES patients(patient_id) ON DELETE RESTRICT,
+        patient_number TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK(status IN ('pending', 'in_flight', 'synced', 'conflict', 'cancelled')),
+        batch_id TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT,
+        acknowledged_at TEXT,
+        server_note TEXT
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_sync_outbox_status_created
+    ON sync_outbox(status, created_at)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_sync_outbox_patient
+    ON sync_outbox(patient_id, version)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_sync_outbox_batch
+    ON sync_outbox(batch_id)
     """,
 )
 

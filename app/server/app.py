@@ -1632,7 +1632,8 @@ def create_app(config: Config | None = None, db=None, repos=None,
                 if prior["payload_hash"] and prior["payload_hash"] != payload_hash:
                     raise HTTPException(status_code=409, detail="Batch identifier was reused with a different payload")
                 return json.loads(prior["response_json"])
-            engine = SyncEngine(repos, device_id=device_id)
+            # Server receives batch via pull payload without binding local sync_state table
+            engine = SyncEngine({"patients": repos["patients"], "sync_conflicts": repos.get("sync_conflicts")}, device_id=device_id)
             report = engine.apply_pull_payload({"patients": body.patients})
             conflicted = sorted({c.patient_number for c in report.conflicts})
             submitted = [str(row.get("patient_number", "")) for row in body.patients]
@@ -1703,6 +1704,114 @@ def create_app(config: Config | None = None, db=None, repos=None,
             raise HTTPException(status_code=409, detail="Conflict is already resolved")
         return {"ok": True, "conflict_id": conflict_id, "status": status,
                 "resolution": choice}
+
+    @app.post("/api/sync/scope-conflicts/reassign", tags=["sync"])
+    def reassign_scope_conflict(body: dict, user=Depends(current_user),
+                                request: Request = None):
+        """Server-authoritative reassignment of a de-scoped patient with pending changes."""
+        require(user, "sync.manage")
+        require(user, "patients.edit")
+
+        patient_number = (body.get("patient_number") or "").strip()
+        target_unit_id = body.get("target_unit_id")
+        reason = (body.get("reason") or "Scope conflict administrative reassignment").strip()
+        expected_version = body.get("expected_version")
+
+        if not patient_number:
+            raise HTTPException(status_code=422, detail="patient_number is required")
+        if target_unit_id is None:
+            raise HTTPException(status_code=422, detail="target_unit_id is required")
+        try:
+            target_unit_id = int(target_unit_id)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=422, detail="Invalid target_unit_id")
+
+        repos = request.app.state.repos
+        db = repos["patients"].db
+
+        # 1. Validate destination department exists and is not root organization
+        unit = repos["units"].get(target_unit_id)
+        if not unit or unit.kind == "organization":
+            raise HTTPException(status_code=422, detail=f"Department #{target_unit_id} does not exist or is inactive")
+
+        # 2. Check user permission over target department (if user is assigned to a specific unit)
+        user_unit_id = user.get("unit_id")
+        user_role = user.get("role")
+        if user_role != "administrator" and user_unit_id is not None:
+            # Non-admins must have parent-tree authority over target_unit_id
+            allowed = db.execute(
+                """
+                WITH RECURSIVE allowed(unit_id) AS (
+                    SELECT unit_id FROM units WHERE unit_id = ?
+                    UNION ALL
+                    SELECT u.unit_id FROM units u JOIN allowed a ON u.parent_id = a.unit_id
+                ) SELECT 1 FROM allowed WHERE unit_id = ?
+                """,
+                (user_unit_id, target_unit_id),
+            ).fetchone()
+            if not allowed:
+                raise HTTPException(status_code=403, detail="Not authorized to assign patients to this department")
+
+        # 3. Transactional validation and atomic reassignment
+        with db.transaction(immediate=True):
+            patient = repos["patients"].get_by_number(patient_number, include_deleted=True)
+            if not patient:
+                raise HTTPException(status_code=404, detail=f"Patient {patient_number} not found")
+
+            if expected_version is not None and int(patient.version) != int(expected_version):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Patient revision changed concurrently (server version: {patient.version}, expected: {expected_version})"
+                )
+
+            # Reassignment adds target department and restores record if deleted
+            current_depts = set(repos["patient_departments"].departments_for(patient.patient_id))
+            if patient.origin_unit_id:
+                current_depts.add(patient.origin_unit_id)
+
+            if target_unit_id in current_depts and not patient.deleted:
+                # Idempotent response if already assigned and active
+                return {
+                    "ok": True,
+                    "patient_number": patient_number,
+                    "target_unit_id": target_unit_id,
+                    "version": patient.version,
+                    "status": "already_assigned",
+                }
+
+            # Update origin or add membership
+            if patient.origin_unit_id is None:
+                patient.origin_unit_id = target_unit_id
+            repos["patient_departments"].set_departments(
+                patient.patient_id, sorted(current_depts | {target_unit_id}), by=user["username"]
+            )
+
+            # Bump patient update so trg_patients_sync_update captures current department_ids in snapshot
+            repos["patients"].update(patient, ["origin_unit_id"])
+
+            if patient.deleted:
+                repos["patients"].restore(patient.patient_id)
+
+            # Refresh patient record to obtain new bumped version from triggers
+            refreshed = repos["patients"].get_by_number(patient_number)
+
+            # Record audit event
+            from app.models import AuditEvent
+            repos["audit"].record(AuditEvent(
+                action="scope_reassigned",
+                entity_type="patient",
+                entity_id=patient_number,
+                details=f"target_unit_id={target_unit_id}; reason={reason}",
+                actor=user["username"],
+            ))
+
+            return {
+                "ok": True,
+                "patient_number": patient_number,
+                "target_unit_id": target_unit_id,
+                "version": refreshed.version,
+                "status": "reassigned",
+            }
 
     @app.get("/api/sync/pull", tags=["sync"])
     def sync_pull(request: Request = None, user=Depends(current_user),
