@@ -247,7 +247,21 @@ class PatientRepository(_Repository):
                 continue
             if not row["snapshot"]:
                 raise RuntimeError("Sync revision snapshot is missing")
-            patients.append(json.loads(row["snapshot"]))
+            p_dict = json.loads(row["snapshot"])
+            # Rehydrate attached clinical bundle if available
+            pid = p_dict.get("patient_id")
+            if pid:
+                p_dict["__bundle__"] = {
+                    "demographics": dict(p_dict),
+                    "encounters": [e.to_row() for e in self._query_clinical_subrecords("encounters", pid)],
+                    "vitals": [v.to_row() for v in self._query_clinical_subrecords("vitals", pid)],
+                    "diagnoses": [d.to_row() for d in self._query_clinical_subrecords("diagnoses", pid)],
+                    "medications": [m.to_row() for m in self._query_clinical_subrecords("medications", pid)],
+                    "allergies": [a.to_row() for a in self._query_clinical_subrecords("allergies", pid)],
+                    "lab_results": [l.to_row() for l in self._query_clinical_subrecords("lab_results", pid)],
+                    "notes": [n.to_row() for n in self._query_clinical_subrecords("notes", pid)],
+                }
+            patients.append(p_dict)
         return {
             "patients": patients,
             "cursor": cursor,
@@ -315,6 +329,21 @@ class PatientRepository(_Repository):
             if patient.origin_unit_id is not None:
                 dept_ids = sorted(set(dept_ids) | {int(patient.origin_unit_id)})
             row["department_ids"] = dept_ids
+
+            # Assemble clinical sub-records bundle if tables exist
+            bundle = {
+                "demographics": dict(row),
+                "encounters": [e.to_row() for e in self._query_clinical_subrecords("encounters", patient.patient_id)],
+                "vitals": [v.to_row() for v in self._query_clinical_subrecords("vitals", patient.patient_id)],
+                "diagnoses": [d.to_row() for d in self._query_clinical_subrecords("diagnoses", patient.patient_id)],
+                "medications": [m.to_row() for m in self._query_clinical_subrecords("medications", patient.patient_id)],
+                "allergies": [a.to_row() for a in self._query_clinical_subrecords("allergies", patient.patient_id)],
+                "lab_results": [l.to_row() for l in self._query_clinical_subrecords("lab_results", patient.patient_id)],
+                "notes": [n.to_row() for n in self._query_clinical_subrecords("notes", patient.patient_id)],
+            }
+            # Keep top-level compatibility with Patient.from_row by embedding bundle into row under '__bundle__'
+            row["__bundle__"] = bundle
+
             payload_json = json.dumps(row, sort_keys=True, default=str)
             payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
             now = to_iso(utcnow())
@@ -348,6 +377,22 @@ class PatientRepository(_Repository):
         except Exception:
             # Table might not exist in old unit test DBs or raw connections
             pass
+
+    def _query_clinical_subrecords(self, table: str, patient_id: int) -> list:
+        try:
+            table_exists = self._query_one(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            )
+            if not table_exists:
+                return []
+            from app.models.records import CLINICAL_MODELS
+            model = CLINICAL_MODELS.get(table)
+            if not model:
+                return []
+            rows = self._query_all(f"SELECT * FROM {table} WHERE patient_id = ?", (patient_id,))
+            return [model.from_row(r) for r in rows]
+        except Exception:
+            return []
 
     def insert(self, patient: Patient, record_outbox: bool = True) -> Patient:
         row = patient.to_row()
@@ -427,6 +472,7 @@ class PatientRepository(_Repository):
     def upsert_from_remote(self, patient: Patient) -> Patient:
         """Insert or update from a sync payload without bumping version."""
         row = patient.to_row()
+        bundle = row.pop("__bundle__", None)
         existing = self.get_by_number(patient.patient_number)
         if existing:
             row["patient_id"] = existing.patient_id
@@ -472,7 +518,16 @@ class ClinicalRecordRepository(_Repository):
         )
         return self.model.from_row(row) if row else None
 
+    def get_by_uuid(self, record_uuid: str) -> Any | None:
+        row = self._query_one(
+            f"SELECT * FROM {self.table} WHERE record_uuid = ?", (record_uuid,)
+        )
+        return self.model.from_row(row) if row else None
+
     def insert(self, record) -> Any:
+        import uuid
+        if hasattr(record, "record_uuid") and not record.record_uuid:
+            record.record_uuid = uuid.uuid4().hex
         row = record.to_row()
         row.pop(self._pk(), None)
         cols = ", ".join(row)
@@ -497,6 +552,30 @@ class ClinicalRecordRepository(_Repository):
         )
         return record
 
+    def upsert_by_uuid(self, record) -> Any:
+        uuid_val = getattr(record, "record_uuid", None) or getattr(record, "encounter_uuid", None)
+        existing = self.get_by_uuid(uuid_val) if uuid_val else None
+        if existing:
+            # Enforce optimistic revision guarding: ignore stale incoming revisions
+            incoming_ver = getattr(record, "version", 1) or 1
+            existing_ver = getattr(existing, "version", 1) or 1
+            if incoming_ver < existing_ver:
+                return existing
+
+            setattr(record, self._pk(), getattr(existing, self._pk()))
+            row = record.to_row()
+            row.pop(self._pk(), None)
+            cols = [k for k in row.keys() if k not in ("record_uuid", "encounter_uuid")]
+            assignments = ", ".join(f"{c} = ?" for c in cols)
+            params = [row[c] for c in cols] + [getattr(existing, self._pk()), incoming_ver]
+            # Atomically condition the update on version ordering
+            self._exec(
+                f"UPDATE {self.table} SET {assignments} WHERE {self._pk()} = ? AND version <= ?",
+                tuple(params),
+            )
+            return record
+        return self.insert(record)
+
     def delete(self, record_id: int) -> bool:
         cur = self._exec(
             f"DELETE FROM {self.table} WHERE {self._pk()} = ?", (record_id,)
@@ -511,6 +590,7 @@ class ClinicalRecordRepository(_Repository):
 
     def _pk(self) -> str:
         return {
+            "encounters": "encounter_id",
             "vitals": "vitals_id",
             "diagnoses": "diagnosis_id",
             "medications": "medication_id",
@@ -518,6 +598,40 @@ class ClinicalRecordRepository(_Repository):
             "lab_results": "lab_id",
             "notes": "note_id",
         }[self.table]
+
+
+class EncounterRepository(ClinicalRecordRepository):
+    table = "encounters"
+
+    def __init__(self, db, model=None):
+        from app.models.records import Encounter
+        super().__init__(db, "encounters", model or Encounter)
+
+    def list_for_patient(self, patient_id: int) -> list[Any]:
+        rows = self._query_all(
+            f"SELECT * FROM {self.table} WHERE patient_id = ? ORDER BY started_at DESC",
+            (patient_id,),
+        )
+        return [self.model.from_row(r) for r in rows]
+
+    def get_by_uuid(self, encounter_uuid: str) -> Any | None:
+        row = self._query_one(
+            f"SELECT * FROM {self.table} WHERE encounter_uuid = ?",
+            (encounter_uuid,),
+        )
+        return self.model.from_row(row) if row else None
+
+    def insert(self, record) -> Any:
+        import uuid
+        from app.utils.dates import to_iso, utcnow
+        now = to_iso(utcnow())
+        if not record.encounter_uuid:
+            record.encounter_uuid = f"enc-{uuid.uuid4().hex}"
+        if not record.created_at:
+            record.created_at = now
+        if not record.updated_at:
+            record.updated_at = now
+        return super().insert(record)
 
 
 class AppointmentRepository(_Repository):
@@ -1412,7 +1526,10 @@ def build_repositories(db) -> dict[str, Any]:
         "stats": StatsRepository(db),
         "template": TemplateRepository(db),
     }
+    repos["encounters"] = EncounterRepository(db)
     for table, model in CLINICAL_MODELS.items():
+        if table == "encounters":
+            continue
         repos[table] = ClinicalRecordRepository(db, table, model)
     from app.storage.access import extend_repositories
     extend_repositories(repos)

@@ -293,7 +293,8 @@ def test_session_registry_migration_upgrades_schema_v5_to_v6(db):
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             ).fetchall()
         }
-        assert version == 12
+        from app.storage.schema import SCHEMA_VERSION
+        assert version == SCHEMA_VERSION
         assert {"auth_sessions", "sync_conflicts", "sync_change_log", "sync_batches", "sync_scope_events", "sync_state", "sync_outbox"} <= tables
     finally:
         migrated.close()

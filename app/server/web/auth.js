@@ -142,3 +142,31 @@ async function loadGoogle() {
 }
 
 loadGoogle();
+
+/* ------------------------------------------------ password view / hide */
+
+function setupPasswordToggles() {
+  document.querySelectorAll(".password-toggle-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.getAttribute("data-target");
+      const input = document.getElementById(targetId);
+      if (!input) return;
+
+      const eye = btn.querySelector(".eye-icon");
+      const eyeOff = btn.querySelector(".eye-off-icon");
+      const isPassword = input.type === "password";
+
+      input.type = isPassword ? "text" : "password";
+      btn.setAttribute("aria-label", isPassword ? "Hide password" : "Show password");
+      btn.title = isPassword ? "Hide password" : "Show password";
+
+      if (eye && eyeOff) {
+        eye.classList.toggle("hidden", isPassword);
+        eyeOff.classList.toggle("hidden", !isPassword);
+      }
+    });
+  });
+}
+
+setupPasswordToggles();
+

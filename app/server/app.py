@@ -1086,6 +1086,33 @@ def create_app(config: Config | None = None, db=None, repos=None,
         require(user, "records.edit")
         return records.add_note(patient_id, body.body, body.category).to_row()
 
+    # ------------------------------------------------------- encounters
+    @app.post("/api/patients/{patient_id}/encounters", status_code=201, tags=["records"])
+    def create_encounter(patient_id: int, body: dict, user=Depends(current_user),
+                         records=Depends(get_records_service)):
+        require(user, "records.edit")
+        enc = records.create_encounter(
+            patient_id,
+            provider=body.get("provider") or user["username"],
+            encounter_type=body.get("encounter_type") or "outpatient",
+            appointment_id=body.get("appointment_id"),
+            unit_id=body.get("unit_id") or user.get("unit_id"),
+        )
+        return enc.to_row()
+
+    @app.get("/api/patients/{patient_id}/encounters", tags=["records"])
+    def list_encounters(patient_id: int, user=Depends(current_user),
+                        records=Depends(get_records_service)):
+        require(user, "records.view")
+        return [e.to_row() for e in records.list_encounters(patient_id)]
+
+    @app.post("/api/encounters/{encounter_uuid}/complete", tags=["records"])
+    def complete_encounter(encounter_uuid: str, user=Depends(current_user),
+                           records=Depends(get_records_service)):
+        require(user, "records.edit")
+        enc = records.complete_encounter(encounter_uuid)
+        return enc.to_row()
+
     # ------------------------------------------------------- appointments
 
     @app.get("/api/appointments", tags=["appointments"])
@@ -1582,9 +1609,15 @@ def create_app(config: Config | None = None, db=None, repos=None,
     def _require_bound_sync_device(user: dict, supplied_device_id: str | None) -> str:
         bound = user.get("device_id")
         if user.get("client_type") != "desktop" or not bound:
-            raise HTTPException(status_code=403, detail="A paired desktop session is required for synchronization")
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "DEVICE_NOT_BOUND", "message": "A paired desktop session is required for synchronization"}
+            )
         if supplied_device_id and supplied_device_id != bound:
-            raise HTTPException(status_code=403, detail="device_id does not match the authenticated workstation")
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "DEVICE_ID_MISMATCH", "message": "device_id does not match the authenticated workstation"}
+            )
         return bound
 
     @app.post("/api/sync/push", tags=["sync"])
@@ -1601,8 +1634,16 @@ def create_app(config: Config | None = None, db=None, repos=None,
             "SELECT unit_id, scope_version FROM devices WHERE device_id = ? AND revoked_at IS NULL",
             (device_id,),
         ).fetchone()
-        if not device or device["unit_id"] is None:
-            raise HTTPException(status_code=403, detail="Workstation must be assigned to a department before syncing")
+        if not device:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "DEVICE_REVOKED", "message": "This workstation has been revoked by an administrator"}
+            )
+        if device["unit_id"] is None:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "DEPARTMENT_REQUIRED", "message": "Workstation must be assigned to a department before syncing"}
+            )
         allowed_units = db.execute(
             "WITH RECURSIVE allowed(unit_id) AS (SELECT unit_id FROM units WHERE unit_id = ? UNION ALL SELECT u.unit_id FROM units u JOIN allowed a ON u.parent_id = a.unit_id) SELECT unit_id FROM allowed",
             (device["unit_id"],),
@@ -1633,7 +1674,8 @@ def create_app(config: Config | None = None, db=None, repos=None,
                     raise HTTPException(status_code=409, detail="Batch identifier was reused with a different payload")
                 return json.loads(prior["response_json"])
             # Server receives batch via pull payload without binding local sync_state table
-            engine = SyncEngine({"patients": repos["patients"], "sync_conflicts": repos.get("sync_conflicts")}, device_id=device_id)
+            server_repos = {k: v for k, v in repos.items() if k != "sync_state"}
+            engine = SyncEngine(server_repos, device_id=device_id)
             report = engine.apply_pull_payload({"patients": body.patients})
             conflicted = sorted({c.patient_number for c in report.conflicts})
             submitted = [str(row.get("patient_number", "")) for row in body.patients]
@@ -1830,8 +1872,16 @@ def create_app(config: Config | None = None, db=None, repos=None,
             "SELECT unit_id, scope_version FROM devices WHERE device_id = ? AND revoked_at IS NULL",
             (bound_device,),
         ).fetchone()
-        if not device or device["unit_id"] is None:
-            raise HTTPException(status_code=403, detail="Workstation must be assigned to a department before syncing")
+        if not device:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "DEVICE_REVOKED", "message": "This workstation has been revoked by an administrator"}
+            )
+        if device["unit_id"] is None:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "DEPARTMENT_REQUIRED", "message": "Workstation must be assigned to a department before syncing"}
+            )
 
         current_scope_version = int(device["scope_version"])
         if scope_version is not None and scope_version < current_scope_version:

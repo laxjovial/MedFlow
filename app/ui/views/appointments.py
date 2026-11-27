@@ -79,6 +79,11 @@ class AppointmentsView(ctk.CTkFrame):
                                   command=lambda i=a["appointment_id"],
                                           s=next_status: self._advance(i, s)
                                   ).pack(side="left", padx=3)
+                if a["status"] in ("checked_in", "in_progress") and "records.edit" in self.app.permissions:
+                    ctk.CTkButton(actions, text="Chart", font=F_SMALL, height=30,
+                                  fg_color="#EBF3FC", hover_color="#D5E6F8", text_color="#185ABC",
+                                  command=lambda pid=a["patient_id"]: self._open_patient_chart(pid)
+                                  ).pack(side="left", padx=3)
                 if a["status"] in ("scheduled", "checked_in"):
                     ctk.CTkButton(actions, text="No-show", font=F_SMALL, height=30,
                                   fg_color="#FDECEA", hover_color="#F8D7D4",
@@ -87,7 +92,24 @@ class AppointmentsView(ctk.CTkFrame):
                                   self._set_status(i, "no_show")).pack(side="left")
 
     def _advance(self, appointment_id: int, status: str) -> None:
+        if status == "checked_in":
+            # Auto-create or link encounter
+            try:
+                appt = self.app.records.repos["appointments"].get(appointment_id)
+                if appt:
+                    self.app.records.create_encounter(
+                        patient_id=appt["patient_id"],
+                        provider=appt.get("provider") or self.app.actor,
+                        appointment_id=appointment_id,
+                        unit_id=appt.get("unit_id"),
+                    )
+            except Exception as exc:
+                pass
         self._set_status(appointment_id, status)
+
+    def _open_patient_chart(self, patient_id: int) -> None:
+        if hasattr(self.app, "navigate"):
+            self.app.navigate("patients", patient_id=patient_id)
 
     def _set_status(self, appointment_id: int, status: str) -> None:
         try:

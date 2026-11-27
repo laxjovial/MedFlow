@@ -6,7 +6,7 @@ file can move between a desktop install and a hosted server without
 translation.
 """
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 TABLES: tuple[str, ...] = (
     # --- identity / organization ---
@@ -204,7 +204,27 @@ TABLES: tuple[str, ...] = (
             ));
     END
     """,
-    # --- clinical chart ---
+    # --- clinical chart & encounters ---
+    """
+    CREATE TABLE IF NOT EXISTS encounters (
+        encounter_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        encounter_uuid TEXT NOT NULL UNIQUE,
+        patient_id INTEGER NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
+        appointment_id INTEGER REFERENCES appointments(appointment_id) ON DELETE SET NULL,
+        unit_id INTEGER REFERENCES units(unit_id),
+        provider TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        encounter_type TEXT NOT NULL DEFAULT 'outpatient'
+            CHECK(encounter_type IN ('outpatient', 'inpatient', 'emergency', 'telehealth')),
+        status TEXT NOT NULL DEFAULT 'in_progress'
+            CHECK(status IN ('in_progress', 'completed', 'cancelled')),
+        version INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        device_id TEXT NOT NULL
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS vitals (
         vitals_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -216,7 +236,11 @@ TABLES: tuple[str, ...] = (
         oxygen_saturation REAL,
         recorded_at TEXT,
         recorded_by TEXT,
-        device_id TEXT
+        device_id TEXT,
+        record_uuid TEXT UNIQUE,
+        encounter_uuid TEXT,
+        unit_id INTEGER REFERENCES units(unit_id),
+        version INTEGER NOT NULL DEFAULT 1
     )
     """,
     """
@@ -228,7 +252,11 @@ TABLES: tuple[str, ...] = (
         status TEXT NOT NULL DEFAULT 'active',
         diagnosed_at TEXT,
         resolved_at TEXT,
-        diagnosed_by TEXT
+        diagnosed_by TEXT,
+        record_uuid TEXT UNIQUE,
+        encounter_uuid TEXT,
+        unit_id INTEGER REFERENCES units(unit_id),
+        version INTEGER NOT NULL DEFAULT 1
     )
     """,
     """
@@ -242,7 +270,12 @@ TABLES: tuple[str, ...] = (
         status TEXT NOT NULL DEFAULT 'active',
         started_at TEXT,
         ended_at TEXT,
-        prescribed_by TEXT
+        prescribed_by TEXT,
+        record_uuid TEXT UNIQUE,
+        encounter_uuid TEXT,
+        unit_id INTEGER REFERENCES units(unit_id),
+        discontinued_reason TEXT,
+        version INTEGER NOT NULL DEFAULT 1
     )
     """,
     """
@@ -252,7 +285,13 @@ TABLES: tuple[str, ...] = (
         substance TEXT NOT NULL,
         reaction TEXT,
         severity TEXT NOT NULL DEFAULT 'unknown',
-        noted_by TEXT
+        status TEXT NOT NULL DEFAULT 'active',
+        noted_by TEXT,
+        noted_at TEXT,
+        record_uuid TEXT UNIQUE,
+        encounter_uuid TEXT,
+        unit_id INTEGER REFERENCES units(unit_id),
+        version INTEGER NOT NULL DEFAULT 1
     )
     """,
     """
@@ -266,7 +305,11 @@ TABLES: tuple[str, ...] = (
         reference_range TEXT,
         flag TEXT NOT NULL DEFAULT 'normal',
         collected_at TEXT,
-        resulted_by TEXT
+        resulted_by TEXT,
+        record_uuid TEXT UNIQUE,
+        encounter_uuid TEXT,
+        unit_id INTEGER REFERENCES units(unit_id),
+        version INTEGER NOT NULL DEFAULT 1
     )
     """,
     """
@@ -277,17 +320,44 @@ TABLES: tuple[str, ...] = (
         unit_id INTEGER REFERENCES units(unit_id),
         category TEXT NOT NULL DEFAULT 'progress',
         body TEXT NOT NULL DEFAULT '',
-        created_at TEXT
+        created_at TEXT,
+        record_uuid TEXT UNIQUE,
+        encounter_uuid TEXT,
+        version INTEGER NOT NULL DEFAULT 1
     )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_encounters_patient ON encounters(patient_id, started_at)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_encounters_uuid ON encounters(encounter_uuid)
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_vitals_patient ON vitals(patient_id, recorded_at)
     """,
     """
+    CREATE INDEX IF NOT EXISTS idx_vitals_uuid ON vitals(record_uuid)
+    """,
+    """
     CREATE INDEX IF NOT EXISTS idx_diagnoses_patient ON diagnoses(patient_id)
     """,
     """
+    CREATE INDEX IF NOT EXISTS idx_diagnoses_uuid ON diagnoses(record_uuid)
+    """,
+    """
     CREATE INDEX IF NOT EXISTS idx_medications_patient ON medications(patient_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_medications_uuid ON medications(record_uuid)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_allergies_uuid ON allergies(record_uuid)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_notes_uuid ON notes(record_uuid)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_lab_results_uuid ON lab_results(record_uuid)
     """,
     # --- appointments / schedule ---
     """

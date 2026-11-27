@@ -572,7 +572,8 @@ class TestRecordTemplate:
         conn.commit()
         assert get_user_version(conn) == 3
         migrate(conn)
-        assert get_user_version(conn) == 12
+        from app.storage.schema import SCHEMA_VERSION
+        assert get_user_version(conn) == SCHEMA_VERSION
 
 
 # ---------------- notifications, invites, multi-department (v5) ----------

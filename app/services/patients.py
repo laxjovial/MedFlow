@@ -102,7 +102,7 @@ class PatientService:
     def chart(self, patient_id: int) -> dict:
         """The full clinical chart for one patient, every section at once."""
         patient = self.get(patient_id)
-        section_keys = ("vitals", "diagnoses", "medications", "allergies",
+        section_keys = ("encounters", "vitals", "diagnoses", "medications", "allergies",
                         "lab_results", "notes")
         chart = {"patient": patient}
         for key in section_keys:

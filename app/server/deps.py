@@ -71,7 +71,10 @@ def current_user(request: Request) -> dict:
         if (not device_row or device_row["revoked_at"] is not None
                 or (device_row["owner_user_id"] is not None
                     and int(device_row["owner_user_id"]) != int(session["user_id"]))):
-            raise HTTPException(status_code=401, detail="Workstation is revoked or no longer assigned to this account")
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "DEVICE_REVOKED", "message": "Workstation is revoked or no longer assigned to this account"}
+            )
 
     user_id = int(payload.get("sub", 0))
     user = request.app.state.repos["users"].get(user_id)

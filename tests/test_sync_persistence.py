@@ -58,7 +58,7 @@ def test_schema_v11_upgrades_to_v12_without_losing_data(tmp_path):
     conn.close()
 
     db = Database(db_file)
-    assert get_user_version(db.connection()) == 12
+    assert get_user_version(db.connection()) == SCHEMA_VERSION
 
     # Verify existing data preserved
     repos = build_repositories(db)

@@ -18,6 +18,9 @@ from typing import Any
 from app.models import AuditEvent, Patient
 from app.models.audit import EVENT_SYNCED
 from app.utils.dates import to_iso, utcnow
+from app.utils.logging_utils import get_logger
+
+log = get_logger("services.sync")
 
 
 @dataclass
@@ -291,6 +294,7 @@ class SyncEngine:
 
                     if local is None:
                         self.repos["patients"].upsert_from_remote(remote)
+                        self._apply_clinical_bundle_if_present(row, remote)
                         total_pulled += 1
                         continue
 
@@ -308,12 +312,18 @@ class SyncEngine:
                             self._record_conflict(local, remote, conflicts)
                             continue
                         self.repos["patients"].upsert_from_remote(remote)
+                        self._apply_clinical_bundle_if_present(row, remote)
                         total_pulled += 1
                     elif remote.version == local.version:
                         if conflicts and (has_local_edit or has_pending_outbox):
                             all_conflicts.extend(conflicts)
                             self._record_conflict(local, remote, conflicts)
                             continue
+                        self._apply_clinical_bundle_if_present(row, remote)
+                    else:
+                        # Even if local version is numerically higher (e.g. from local notes/vitals edits),
+                        # unpack any incoming remote clinical sub-records additively
+                        self._apply_clinical_bundle_if_present(row, remote)
 
                 # 3. Advance cursors atomically
                 if state_repo is not None:
@@ -367,6 +377,7 @@ class SyncEngine:
             local = self.repos["patients"].get_by_number(remote.patient_number)
             if local is None:
                 self.repos["patients"].upsert_from_remote(remote)
+                self._apply_clinical_bundle_if_present(row, remote)
                 report.pulled += 1
                 continue
             conflicts = self._detect_conflicts(local, remote)
@@ -378,6 +389,7 @@ class SyncEngine:
                     self._record_conflict(local, remote, conflicts)
                     continue
                 self.repos["patients"].upsert_from_remote(remote)
+                self._apply_clinical_bundle_if_present(row, remote)
                 report.pulled += 1
             elif (remote.updated_at or "") == (local.updated_at or ""):
                 if conflicts and has_local_edit:
@@ -386,10 +398,59 @@ class SyncEngine:
                     continue
                 if remote.version > local.version:
                     self.repos["patients"].upsert_from_remote(remote)
+                    self._apply_clinical_bundle_if_present(row, remote)
                     report.pulled += 1
+                else:
+                    self._apply_clinical_bundle_if_present(row, remote)
+            else:
+                # Even if timestamps differ or local version is higher/equal, apply clinical sub-records bundle
+                self._apply_clinical_bundle_if_present(row, remote)
         self.repos["patients"].db.commit()
         report.finished_at = to_iso(utcnow())
         return report
+
+    def _apply_clinical_bundle_if_present(self, row: dict, remote: Patient) -> None:
+        """Unpack attached clinical sub-records bundle and apply idempotently by UUID."""
+        bundle = row.get("__bundle__")
+        if not bundle or not isinstance(bundle, dict):
+            return
+
+        # Fetch local patient to ensure we have local patient_id
+        local_p = self.repos["patients"].get_by_number(remote.patient_number)
+        if not local_p:
+            return
+        pid = local_p.patient_id
+
+        applied_any = False
+        from app.models.records import CLINICAL_MODELS
+        for section, records in bundle.items():
+            if section == "demographics" or not isinstance(records, list):
+                continue
+            repo = self.repos.get(section)
+            model_cls = CLINICAL_MODELS.get(section)
+            if not repo or not model_cls:
+                continue
+
+            for rec_dict in records:
+                try:
+                    rec_dict["patient_id"] = pid
+                    model_obj = model_cls.from_row(rec_dict)
+                    if hasattr(repo, "upsert_by_uuid"):
+                        repo.upsert_by_uuid(model_obj)
+                        applied_any = True
+                    elif hasattr(repo, "insert"):
+                        repo.insert(model_obj)
+                        applied_any = True
+                except Exception as exc:
+                    log.warning("Failed applying clinical sub-record %s: %s", section, exc)
+
+        # If sub-records were applied and local patient was not updated in this cycle, touch updated_at
+        # so SQLite trigger fires an entry into sync_change_log with new high watermark
+        if applied_any:
+            self.repos["patients"]._exec(
+                "UPDATE patients SET updated_at = ?, device_id = ? WHERE patient_id = ?",
+                (to_iso(utcnow()), self.device_id, pid),
+            )
 
     def _detect_conflicts(self, local: Patient, remote: Patient) -> list[SyncConflict]:
         fields = ("name", "age", "sex", "phone", "email", "address",
@@ -541,7 +602,7 @@ class SyncEngine:
             report.pushed = pushed_count
 
         except Exception as exc:
-            report.error = str(exc)
+            report.error = f"{type(exc).__name__}: {exc}"
         finally:
             report.finished_at = to_iso(utcnow())
             if report.error is None:

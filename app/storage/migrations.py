@@ -415,7 +415,82 @@ MIGRATIONS: list[tuple[int, "callable"]] = [
             "ON sync_outbox(batch_id)"
         ),
     )),
+    # v12 -> v13: clinical encounters and uuid/version attributes for cross-workstation sync.
+    (13, lambda conn: _migrate_clinical_encounters_v13(conn)),
 ]
+
+
+def _migrate_clinical_encounters_v13(conn: sqlite3.Connection) -> None:
+    import uuid
+
+    # 1. Create encounters table
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS encounters (
+            encounter_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            encounter_uuid TEXT NOT NULL UNIQUE,
+            patient_id INTEGER NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
+            appointment_id INTEGER REFERENCES appointments(appointment_id) ON DELETE SET NULL,
+            unit_id INTEGER REFERENCES units(unit_id),
+            provider TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            ended_at TEXT,
+            encounter_type TEXT NOT NULL DEFAULT 'outpatient'
+                CHECK(encounter_type IN ('outpatient', 'inpatient', 'emergency', 'telehealth')),
+            status TEXT NOT NULL DEFAULT 'in_progress'
+                CHECK(status IN ('in_progress', 'completed', 'cancelled')),
+            version INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_encounters_patient ON encounters(patient_id, started_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_encounters_uuid ON encounters(encounter_uuid)")
+
+    # 2. Add columns to clinical tables if missing
+    def _add_col_if_missing(table: str, col: str, ddl: str) -> None:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        if not table_exists:
+            return
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if col not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+    for table in ("vitals", "diagnoses", "medications", "allergies", "lab_results", "notes"):
+        _add_col_if_missing(table, "record_uuid", "record_uuid TEXT")
+        _add_col_if_missing(table, "encounter_uuid", "encounter_uuid TEXT")
+        _add_col_if_missing(table, "version", "version INTEGER NOT NULL DEFAULT 1")
+        if table != "notes":
+            _add_col_if_missing(table, "unit_id", "unit_id INTEGER REFERENCES units(unit_id)")
+
+    _add_col_if_missing("medications", "discontinued_reason", "discontinued_reason TEXT")
+    _add_col_if_missing("allergies", "status", "status TEXT NOT NULL DEFAULT 'active'")
+    _add_col_if_missing("allergies", "noted_at", "noted_at TEXT")
+
+    # 3. Backfill missing record_uuids for existing rows
+    pk_map = {
+        "vitals": "vitals_id",
+        "diagnoses": "diagnosis_id",
+        "medications": "medication_id",
+        "allergies": "allergy_id",
+        "lab_results": "lab_id",
+        "notes": "note_id",
+    }
+    for table, pk in pk_map.items():
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        if not table_exists:
+            continue
+        rows = conn.execute(f"SELECT {pk} FROM {table} WHERE record_uuid IS NULL OR record_uuid = ''").fetchall()
+        for r in rows:
+            conn.execute(
+                f"UPDATE {table} SET record_uuid = ? WHERE {pk} = ?",
+                (uuid.uuid4().hex, r[0]),
+            )
+        conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_uuid ON {table}(record_uuid)")
 
 
 def get_user_version(conn: sqlite3.Connection) -> int:
