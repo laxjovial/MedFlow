@@ -51,6 +51,12 @@ class SettingsView(ctk.CTkFrame):
             ctk.CTkButton(mode_row, text="Connect to server…", font=F_SMALL,
                           height=30, command=self._go_network).pack(side="left", padx=8)
 
+        # --------------------------------------------- sync conflict review
+        if "sync.manage" in app.permissions and "patients.view" in app.permissions:
+            from app.ui.views.sync_conflicts import SyncConflictPanel
+            self.conflict_panel = SyncConflictPanel(scroll, app)
+            self.conflict_panel.pack(fill="x", pady=(0, 12))
+
         # ---------------------------------------------------------- appearance
         look = Section(scroll, "Appearance")
         look.pack(fill="x", pady=(0, 12))
@@ -268,6 +274,9 @@ class SettingsView(ctk.CTkFrame):
                                   hover_color="#F8D7D4", text_color=DANGER,
                                   command=lambda uid=g.user_id:
                                   self._revoke_temp(uid)).pack(side="right")
+
+        if hasattr(self, "conflict_panel"):
+            self.conflict_panel.load_conflicts()
 
         for w in self.backup_list.winfo_children():
             w.destroy()

@@ -102,6 +102,22 @@ class MainWindow(ctk.CTk):
         self.current_view = view_cls(self.container, self.app)
         self.current_view.pack(fill="both", expand=True)
 
+    def update_sync_status(self, event) -> None:
+        """Update header synchronization indicator safely from UI event loop."""
+        state_labels = {
+            "idle": "● Synced",
+            "syncing": "⟳ Syncing…",
+            "backing_off": "⚠ Sync offline",
+            "authentication_required": "🔒 Pairing required",
+            "device_revoked": "⛔ Device revoked",
+            "stopped": "",
+        }
+        indicator = state_labels.get(str(event.state.value if hasattr(event.state, 'value') else event.state), "")
+        parts = [self.app.config.facility_name, self.app.today_label()]
+        if indicator:
+            parts.insert(0, indicator)
+        self._header_right.configure(text=" · ".join(parts))
+
     def _on_close(self) -> None:
         self.app.shutdown()
         self.destroy()

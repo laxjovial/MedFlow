@@ -490,3 +490,45 @@ details[open] > summary { margin-bottom: 10px; }
 }
 .picked-chip button { border: none; background: none; cursor: pointer; color: var(--danger); font-size: 13px; padding: 0; }
 .inline-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
+
+/* ---------------- password toggle field ---------------- */
+
+.password-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+.password-wrap input {
+  width: 100%;
+  padding-right: 42px;
+}
+.password-toggle-btn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: none;
+  border: none;
+  padding: 6px;
+  cursor: pointer;
+  color: var(--muted);
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 0.15s, background-color 0.15s;
+}
+.password-toggle-btn:hover {
+  color: var(--ink);
+  background: var(--accent-soft);
+}
+.password-toggle-btn:focus-visible {
+  outline: 2px solid var(--accent);
+}
+.password-toggle-btn svg {
+  width: 18px;
+  height: 18px;
+  pointer-events: none;
+}
+

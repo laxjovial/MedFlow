@@ -36,7 +36,8 @@ class LoginCancelled(Exception):
 class AppController:
     """One signed-in desktop session."""
 
-    def __init__(self, data_dir: Path, db_path: Path | None = None):
+    def __init__(self, data_dir: Path, db_path: Path | None = None,
+                 credential_store: Any | None = None):
         self.config = Config.load(data_dir)
         self.data_dir = Path(data_dir)
         self.db = Database(db_path or self.config.resolve_database_path(
@@ -49,10 +50,46 @@ class AppController:
             self.db.db_path, self.config.resolve_backup_dir(data_dir.parent))
         self.security = SecurityService(self.repos["users"])
 
+        # Credential store: injectable for tests, defaults to OS keyring
+        if credential_store is not None:
+            self.credential_store = credential_store
+        else:
+            try:
+                from app.services.credentials import get_default_credential_store
+                self.credential_store = get_default_credential_store()
+            except Exception as exc:
+                log.warning("Secure credential store unavailable on startup: %s", exc)
+                self.credential_store = None
+
         self.user: User | None = None
         self._services: dict[str, object] = {}
         self._main_window = None
         self._sync_timer = None
+        self.sync_token: str | None = None
+        self.sync_transport = None
+        self.sync_worker = None
+        self._sync_poll_job = None
+
+        # Load existing device token from credential store if available
+        self._load_stored_device_credential()
+
+    def _credential_account(self) -> str:
+        """Namespaced credential account identifier bound to facility and device."""
+        facility = (self.config.facility_name or "default").strip().lower().replace(" ", "_")
+        return f"{facility}:{self.device_id}"
+
+    def _load_stored_device_credential(self) -> None:
+        """Retrieve persisted workstation token from secure storage at startup."""
+        if self.credential_store is None:
+            return
+        try:
+            from app.services.credentials import DEFAULT_SERVICE_NAME
+            token = self.credential_store.get(DEFAULT_SERVICE_NAME, self._credential_account())
+            if token:
+                self.sync_token = token
+                log.info("Loaded workstation device credential from secure storage for '%s'", self.device_id)
+        except Exception as exc:
+            log.warning("Could not load stored credential from OS keyring: %s", exc)
 
     # ------------------------------------------------------------------ #
     # session
@@ -162,6 +199,34 @@ class AppController:
         identity = payload.get("identity") or {}
         if not identity:
             raise AuthenticationError("Pairing response was incomplete.")
+
+        token = payload.get("token")
+        if token:
+            # 1. Store token in secure OS credential store first
+            if self.credential_store is None:
+                raise AuthenticationError(
+                    "Secure OS credential storage is unavailable. Cannot store workstation pairing token securely."
+                )
+
+            from app.services.credentials import DEFAULT_SERVICE_NAME
+            try:
+                self.credential_store.store(DEFAULT_SERVICE_NAME, self._credential_account(), token)
+            except Exception as exc:
+                raise AuthenticationError(
+                    f"Failed to persist pairing token to secure credential store: {type(exc).__name__}"
+                ) from exc
+
+            # 2. Update memory and non-sensitive configuration only after successful persistence
+            self.sync_token = token
+            self.config.api_base_url = server_url.strip().rstrip("/")
+            self.config.storage_mode = STORAGE_NETWORK
+            self.config.save()
+
+            # 3. Refresh transport and wake/start worker
+            self._ensure_sync_transport()
+            if hasattr(self, "sync_worker") and self.sync_worker:
+                self.sync_worker.trigger_sync()
+
         return self._adopt_paired_identity(identity)
 
     def _adopt_paired_identity(self, identity: dict) -> User:
@@ -207,11 +272,104 @@ class AppController:
     # ------------------------------------------------------------------ #
     # main window plumbing
 
+    # ------------------------------------------------------------------ #
+    # synchronization & background worker
+    # ------------------------------------------------------------------ #
+
+    def _ensure_sync_transport(self):
+        """Create or update HttpSyncTransport if workstation has network config and token."""
+        if not self.config.is_network_mode() or not self.sync_token:
+            self.sync_transport = None
+            return None
+
+        from app.services.transport import HttpSyncTransport
+        if (
+            self.sync_transport is None
+            or self.sync_transport.base_url != self.config.api_base_url
+            or self.sync_transport.token != self.sync_token
+        ):
+            self.sync_transport = HttpSyncTransport(
+                base_url=self.config.api_base_url,
+                token=self.sync_token,
+                device_id=self.device_id,
+            )
+        return self.sync_transport
+
+    def _init_sync_worker(self) -> None:
+        """Initialize and start the background sync worker owned by this controller session."""
+        from app.services.sync_worker import SyncWorker
+
+        freq_sec = max(5, self.config.sync.frequency_minutes) * 60.0
+        self._ensure_sync_transport()
+
+        self.sync_worker = SyncWorker(
+            db_path=self.db.db_path,
+            device_id=self.device_id,
+            transport_factory=self._ensure_sync_transport,
+            interval_seconds=freq_sec,
+        )
+        self.sync_worker.on_revoked = self._on_device_revoked
+
+        if self.config.is_network_mode() and self.sync_token:
+            self.sync_worker.start()
+
+    def _on_device_revoked(self, device_id: str) -> None:
+        """Purge stored workstation credential only on confirmed device revocation."""
+        log.warning("Workstation device '%s' revoked by central server — purging stored credential", device_id)
+        if self.credential_store:
+            try:
+                from app.services.credentials import DEFAULT_SERVICE_NAME
+                self.credential_store.delete(DEFAULT_SERVICE_NAME, self._credential_account())
+            except Exception as exc:
+                log.warning("Could not delete revoked credential from store: %s", exc)
+        self.sync_token = None
+        self.sync_transport = None
+
+    def _start_sync_event_polling(self) -> None:
+        """Poll the sync worker event queue on the Tkinter main thread."""
+        if not self._main_window or not self.sync_worker:
+            return
+
+        def poll_queue():
+            if not self.sync_worker:
+                return
+            while not self.sync_worker.event_queue.empty():
+                try:
+                    event = self.sync_worker.event_queue.get_nowait()
+                    self._handle_sync_event_on_ui(event)
+                except Exception as exc:
+                    log.warning("Error consuming sync event on UI thread: %s", exc)
+
+            if self._main_window:
+                try:
+                    self._sync_poll_job = self._main_window.after(500, poll_queue)
+                except Exception:
+                    pass
+
+        self._sync_poll_job = self._main_window.after(500, poll_queue)
+
+    def _handle_sync_event_on_ui(self, event) -> None:
+        """Process sync worker notifications strictly on the Tkinter UI thread."""
+        from app.services.sync_worker import SyncEventType
+
+        # Update header status if main window is active
+        if self._main_window and hasattr(self._main_window, "update_sync_status"):
+            self._main_window.update_sync_status(event)
+
+        if event.event_type == SyncEventType.AUTH_FAILED:
+            self.toast("Synchronization paused: workstation authentication expired. Please re-pair in Settings.", "warn")
+        elif event.event_type == SyncEventType.DEVICE_REVOKED:
+            self.toast("Synchronization stopped: this workstation has been revoked by an administrator.", "error")
+        elif event.event_type == SyncEventType.SCOPE_RESET_REQUIRED:
+            self.toast("Department scope updated: patient roster refreshed from central server.", "info")
+
     def run(self) -> None:
         apply_theme(self.config.theme)
         from app.ui.main_window import MainWindow
         self._main_window = MainWindow(self)
         self._schedule_automation()
+        self._init_sync_worker()
+        self._start_sync_event_polling()
         self._main_window.mainloop()
 
     @property
@@ -416,17 +574,43 @@ class AppController:
     # teardown
 
     def logout(self) -> None:
+        if self._sync_poll_job and self._main_window:
+            try:
+                self._main_window.after_cancel(self._sync_poll_job)
+            except Exception:
+                pass
+            self._sync_poll_job = None
+
+        if self.sync_worker:
+            self.sync_worker.stop(timeout_seconds=3.0)
+            self.sync_worker = None
+
+        self.sync_token = None
+        self.sync_transport = None
+
         if self._main_window:
             self._main_window.destroy()
         self.user = None
         self.db.close()
 
     def shutdown(self) -> None:
+        if self._sync_poll_job and self._main_window:
+            try:
+                self._main_window.after_cancel(self._sync_poll_job)
+            except Exception:
+                pass
+            self._sync_poll_job = None
+
         if self._sync_timer and self._main_window:
             try:
                 self._main_window.after_cancel(self._sync_timer)
             except Exception:
                 pass
+
+        if self.sync_worker:
+            self.sync_worker.stop(timeout_seconds=3.0)
+            self.sync_worker = None
+
         self.db.close()
 
 

@@ -60,14 +60,24 @@ class RecordsService:
     # helpers
 
     def _patient_exists(self, patient_id: int) -> None:
-        if not self.repos["patients"].get(patient_id):
+        p = self.repos["patients"].get(patient_id)
+        if not p:
             raise NotFoundError(f"Patient #{patient_id} does not exist.")
+        return p
 
     def _history(self, patient_id: int, description: str) -> None:
         self.repos["audit"].add_history(PatientHistoryEvent(
             patient_id=patient_id, event_type=EVENT_CREATED,
             description=description, actor=self.actor,
         ))
+
+    def _touch_patient(self, patient_id: int) -> None:
+        """Bump patient version and update sync outbox so new clinical sub-records trigger synchronization."""
+        p = self.repos["patients"].get(patient_id)
+        if p:
+            p.updated_by = self.actor
+            p.device_id = self.device_id
+            self.repos["patients"].update(p, ["updated_by", "device_id"], bump_version=True, record_outbox=True)
 
     # ------------------------------------------------------------------ #
     # vitals
@@ -112,6 +122,7 @@ class RecordsService:
         self.repos["vitals"].insert(vitals)
         bits = [f"{k.replace('_', ' ')}: {v}" for k, v in clean.items() if v is not None]
         self._history(patient_id, "Vitals recorded — " + ", ".join(bits) + ".")
+        self._touch_patient(patient_id)
         return vitals
 
     # ------------------------------------------------------------------ #
@@ -131,6 +142,7 @@ class RecordsService:
         )
         self.repos["diagnoses"].insert(dx)
         self._history(patient_id, f"Diagnosis recorded: {description} ({status}).")
+        self._touch_patient(patient_id)
         return dx
 
     def resolve_diagnosis(self, diagnosis_id: int) -> Diagnosis:
@@ -141,6 +153,7 @@ class RecordsService:
         dx.resolved_at = utcnow()
         self.repos["diagnoses"].update(dx, ["status", "resolved_at"])
         self._history(dx.patient_id, f"Diagnosis resolved: {dx.description}.")
+        self._touch_patient(dx.patient_id)
         return dx
 
     # ------------------------------------------------------------------ #
@@ -161,6 +174,7 @@ class RecordsService:
         )
         self.repos["medications"].insert(med)
         self._history(patient_id, f"Medication started: {name}.")
+        self._touch_patient(patient_id)
         return med
 
     def discontinue_medication(self, medication_id: int) -> Medication:
@@ -171,6 +185,7 @@ class RecordsService:
         med.ended_at = utcnow()
         self.repos["medications"].update(med, ["status", "ended_at"])
         self._history(med.patient_id, f"Medication discontinued: {med.name}.")
+        self._touch_patient(med.patient_id)
         return med
 
     # ------------------------------------------------------------------ #
@@ -191,6 +206,7 @@ class RecordsService:
         )
         self.repos["allergies"].insert(allergy)
         self._history(patient_id, f"Allergy noted: {substance} ({severity}).")
+        self._touch_patient(patient_id)
         return allergy
 
     # ------------------------------------------------------------------ #
@@ -227,6 +243,7 @@ class RecordsService:
                 details=f"Critical lab result: {label}", actor=self.actor,
             ))
         self._history(patient_id, f"Lab result added: {label} ({flag}).")
+        self._touch_patient(patient_id)
         return lab
 
     # ------------------------------------------------------------------ #
@@ -246,7 +263,79 @@ class RecordsService:
         )
         self.repos["notes"].insert(note)
         self._history(patient_id, f"{category.title()} note added.")
+        self._touch_patient(patient_id)
         return note
+
+    # ------------------------------------------------------------------ #
+    # encounters
+    # ------------------------------------------------------------------ #
+
+    def create_encounter(self, patient_id: int, provider: str,
+                         encounter_type: str = "outpatient",
+                         appointment_id: int | None = None,
+                         unit_id: int | None = None) -> Any:
+        self._patient_exists(patient_id)
+        from app.models.records import Encounter
+        import uuid
+
+        # Check-in idempotency: prevent duplicate active encounters for the same appointment
+        if appointment_id is not None:
+            active_encs = self.repos["encounters"]._query_all(
+                "SELECT * FROM encounters WHERE appointment_id = ? AND status != 'cancelled'",
+                (appointment_id,),
+            )
+            if active_encs:
+                return Encounter.from_row(active_encs[0])
+
+        now = utcnow()
+        enc = Encounter(
+            patient_id=patient_id,
+            provider=provider or self.actor,
+            started_at=now,
+            encounter_uuid=f"enc-{uuid.uuid4().hex}",
+            appointment_id=appointment_id,
+            unit_id=unit_id,
+            encounter_type=encounter_type,
+            status="in_progress",
+            version=1,
+            device_id=self.device_id,
+            created_at=now,
+            updated_at=now,
+        )
+        self.repos["encounters"].insert(enc)
+        self._history(patient_id, f"Clinical encounter started with {enc.provider} ({encounter_type}).")
+        self.repos["audit"].record(AuditEvent(
+            action="encounter_started", entity_type="encounter",
+            entity_id=enc.encounter_uuid,
+            details=f"provider={enc.provider}; type={encounter_type}",
+            actor=self.actor, device_id=self.device_id, unit_id=unit_id,
+        ))
+        self._touch_patient(patient_id)
+        return enc
+
+    def complete_encounter(self, encounter_uuid: str) -> Any:
+        enc = self.repos["encounters"].get_by_uuid(encounter_uuid)
+        if not enc:
+            raise NotFoundError("Encounter not found.")
+        now = utcnow()
+        enc.status = "completed"
+        enc.ended_at = now
+        enc.updated_at = now
+        enc.version += 1
+        self.repos["encounters"].update(enc, ["status", "ended_at", "updated_at", "version"])
+        self._history(enc.patient_id, f"Clinical encounter {enc.encounter_uuid} completed.")
+        self.repos["audit"].record(AuditEvent(
+            action="encounter_completed", entity_type="encounter",
+            entity_id=enc.encounter_uuid,
+            details=f"ended_at={to_iso(now)}",
+            actor=self.actor, device_id=self.device_id, unit_id=enc.unit_id,
+        ))
+        self._touch_patient(enc.patient_id)
+        return enc
+
+    def list_encounters(self, patient_id: int) -> list:
+        self._patient_exists(patient_id)
+        return self.repos["encounters"].list_for_patient(patient_id)
 
     # ------------------------------------------------------------------ #
     # appointments
@@ -357,9 +446,18 @@ class TemplateService:
 
     VALID_TYPES = VALUE_TYPES
 
-    def __init__(self, repos, actor: str = "system"):
+    def __init__(self, repos, actor: str = "system", device_id: str = "workstation-01"):
         self.repos = repos
         self.actor = actor
+        self.device_id = device_id
+
+    def _touch_patient(self, patient_id: int) -> None:
+        """Bump patient version and update sync outbox so new clinical sub-records trigger synchronization."""
+        p = self.repos["patients"].get(patient_id)
+        if p:
+            p.updated_by = self.actor
+            p.device_id = self.device_id
+            self.repos["patients"].update(p, ["updated_by", "device_id"], bump_version=True, record_outbox=True)
 
     # ------------------------------------------------------- definitions
 
@@ -553,6 +651,7 @@ class TemplateService:
             description=f"{action} — {desc}", actor=self.actor,
             unit_id=patient.origin_unit_id,
         ))
+        self._touch_patient(patient_id)
         return self._entry(field, clean,
                            self.repos["template"].get_value(template_id,
                                                             patient_id))
